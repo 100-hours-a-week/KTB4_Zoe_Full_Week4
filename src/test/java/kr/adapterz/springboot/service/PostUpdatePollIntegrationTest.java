@@ -29,10 +29,15 @@ import org.springframework.boot.testcontainers.service.connection.ServiceConnect
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -78,6 +83,9 @@ class PostUpdatePollIntegrationTest {
 
     @Autowired
     private PostVersionRepository postVersionRepository;
+
+    @Autowired
+    private TransactionTemplate transactionTemplate;
 
     @MockitoBean
     private CurrentUserProvider currentUserProvider;
@@ -239,6 +247,80 @@ class PostUpdatePollIntegrationTest {
                     .extracting(option -> option.getContent())
                     .containsExactly("Java", "Kotlin");
         }
+    }
+
+    @Test
+    @DisplayName("수정이 락을 기다리는 동안 투표가 저장되면 선택지를 수정하지 않는다")
+    void rejectPollUpdateWhenVoteCommitsWhileWaitingForLock() throws Exception {
+        PollContext context = saveContext();
+        User voter = userRepository.saveAndFlush(User.of("waiting-voter@example.com", "password", "waiting-voter", null));
+        given(imageStorageService.storePostImages(org.mockito.ArgumentMatchers.any())).willReturn(List.of());
+
+        ThreadLocal<Long> userIdByThread = new ThreadLocal<>();
+        given(currentUserProvider.getCurrentUserId()).willAnswer(invocation -> userIdByThread.get());
+        Long votedOptionId = context.poll().getOptions().getFirst().getId();
+        PollVoteRequestDto voteRequest = new PollVoteRequestDto();
+        ReflectionTestUtils.setField(voteRequest, "option_id", votedOptionId);
+        PollUpdateRequestDto updateRequest = pollRequest(List.of(
+                option(votedOptionId, "Changed"),
+                option(null, "Python")
+        ));
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch voted = new CountDownLatch(1);
+        Object updateResult;
+        try {
+            Future<?> vote = executor.submit(() -> {
+                userIdByThread.set(voter.getId());
+                transactionTemplate.executeWithoutResult(status -> {
+                    pollVoteService.vote(context.post().getId(), voteRequest);
+                    voted.countDown();
+                    awaitLockWait();
+                });
+            });
+            assertThat(voted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<Object> update = executor.submit(() -> {
+                userIdByThread.set(context.author().getId());
+                try {
+                    return postService.updatePost(context.post().getId(), postRequest("동시 수정", "본문"), updateRequest);
+                } catch (RuntimeException e) {
+                    return e;
+                }
+            });
+            vote.get(20, TimeUnit.SECONDS);
+            updateResult = update.get(20, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(pollVoteRepository.count()).isOne();
+        assertThat(pollRepository.findByPostIdWithOptions(context.post().getId()).orElseThrow().getOptions())
+                .extracting(option -> option.getContent())
+                .containsExactly("Java", "Kotlin");
+        assertThat(updateResult).isInstanceOf(PollOptionsLockedException.class);
+        assertThat(postRepository.findById(context.post().getId()).orElseThrow().getTitle())
+                .isEqualTo("원래 제목");
+    }
+
+    private void awaitLockWait() {
+        try (Connection connection = DriverManager.getConnection(mysql.getJdbcUrl(), "root", mysql.getPassword());
+             Statement statement = connection.createStatement()) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (System.nanoTime() < deadline) {
+                try (ResultSet result = statement.executeQuery(
+                        "SELECT COUNT(*) FROM performance_schema.data_lock_waits")) {
+                    result.next();
+                    if (result.getInt(1) > 0) {
+                        return;
+                    }
+                }
+                Thread.sleep(50);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        throw new IllegalStateException("수정 요청이 락을 기다리지 않았습니다.");
     }
 
     @Test
