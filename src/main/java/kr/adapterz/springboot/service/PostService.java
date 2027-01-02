@@ -47,6 +47,7 @@ import kr.adapterz.springboot.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
@@ -171,7 +172,8 @@ public class PostService {
         return toDetailResponse(post, currentUserId);
     }
 
-    @Transactional
+    // 락을 기다리는 동안 저장된 투표까지 세도록 READ COMMITTED로 조회한다.
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public PostUpdateResponseDto updatePost(
             Long postId,
             MultipartPostUpdateRequestDto request,
